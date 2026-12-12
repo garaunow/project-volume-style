@@ -1,0 +1,183 @@
+package com.volumestyle.app
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Context
+import android.graphics.PixelFormat
+import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+
+class VolumeStyleService : AccessibilityService() {
+
+    private lateinit var am: AudioManager
+    private lateinit var wm: WindowManager
+    private val handler = Handler(Looper.getMainLooper())
+
+    private var panel: VolumePanelView? = null
+    private var panelStyle = -1
+    private var hiding = false
+    private var stream = AudioManager.STREAM_MUSIC
+    private val cycle = intArrayOf(
+        AudioManager.STREAM_MUSIC,
+        AudioManager.STREAM_RING,
+        AudioManager.STREAM_ALARM
+    )
+
+    private val hideRunnable = Runnable { hidePanel() }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onInterrupt() {}
+
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        val code = event.keyCode
+        if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) return false
+        if (!Prefs.enabled(this)) return false
+
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            stream = pickStream()
+            try {
+                am.adjustStreamVolume(
+                    stream,
+                    if (code == KeyEvent.KEYCODE_VOLUME_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
+                    0
+                )
+            } catch (e: SecurityException) {
+                // mis. mode Jangan Ganggu menahan perubahan ke senyap
+            }
+            showPanel()
+        }
+        return true
+    }
+
+    private fun pickStream(): Int {
+        if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION)
+            return AudioManager.STREAM_VOICE_CALL
+        if (panel != null && !hiding) return stream
+        return if (am.isMusicActive) AudioManager.STREAM_MUSIC else AudioManager.STREAM_RING
+    }
+
+    private fun labelOf(s: Int) = when (s) {
+        AudioManager.STREAM_MUSIC -> "Media"
+        AudioManager.STREAM_RING -> "Dering"
+        AudioManager.STREAM_ALARM -> "Alarm"
+        else -> "Panggilan"
+    }
+
+    private fun showPanel() {
+        val style = Prefs.style(this)
+        var fresh = false
+        if (panel == null || panelStyle != style) {
+            removePanel()
+            if (!createPanel(style)) return
+            fresh = true
+        }
+        val v = panel ?: return
+        hiding = false
+        v.animate().cancel()
+        refresh(fresh)
+        if (fresh || v.alpha < 1f) {
+            v.alpha = if (fresh) 0f else v.alpha
+            v.translationX = if (fresh) offset(style) else v.translationX
+            v.animate().alpha(1f).translationX(0f).setDuration(170).start()
+        }
+        resetTimer()
+    }
+
+    private fun offset(style: Int): Float {
+        val o = dp(36).toFloat()
+        return if (style == VolumePanelView.IOS) -o else o
+    }
+
+    private fun createPanel(style: Int): Boolean {
+        val v = VolumePanelView(this, style)
+        v.onLevelChange = { l ->
+            try {
+                am.setStreamVolume(stream, l, 0)
+            } catch (e: SecurityException) {
+            }
+            resetTimer()
+        }
+        v.onIconClick = {
+            if (stream != AudioManager.STREAM_VOICE_CALL) {
+                val i = cycle.indexOf(stream)
+                stream = cycle[(i + 1) % cycle.size]
+                refresh(false)
+            }
+        }
+        v.onActivity = { resetTimer() }
+
+        val (w, h) = VolumePanelView.sizeDp(style)
+        val lp = WindowManager.LayoutParams(
+            dp(w), dp(h),
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = if (style == VolumePanelView.IOS) Gravity.START or Gravity.CENTER_VERTICAL
+        else Gravity.END or Gravity.CENTER_VERTICAL
+        lp.x = dp(12)
+        return try {
+            wm.addView(v, lp)
+            panel = v
+            panelStyle = style
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun refresh(instant: Boolean) {
+        val v = panel ?: return
+        v.maxLevel = am.getStreamMaxVolume(stream)
+        v.label = labelOf(stream)
+        val cur = am.getStreamVolume(stream)
+        if (instant) v.setLevelInstant(cur) else v.setLevelAnimated(cur)
+        v.invalidate()
+    }
+
+    private fun resetTimer() {
+        handler.removeCallbacks(hideRunnable)
+        handler.postDelayed(hideRunnable, 2500)
+    }
+
+    private fun hidePanel() {
+        val v = panel ?: return
+        hiding = true
+        v.animate().alpha(0f).translationX(offset(panelStyle)).setDuration(190)
+            .withEndAction { if (hiding && panel === v) removePanel() }
+            .start()
+    }
+
+    private fun removePanel() {
+        handler.removeCallbacks(hideRunnable)
+        panel?.let {
+            it.animate().cancel()
+            try {
+                wm.removeView(it)
+            } catch (e: Exception) {
+            }
+        }
+        panel = null
+        panelStyle = -1
+        hiding = false
+    }
+
+    override fun onDestroy() {
+        removePanel()
+        super.onDestroy()
+    }
+}
